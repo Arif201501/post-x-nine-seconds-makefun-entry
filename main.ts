@@ -97,11 +97,19 @@ function defaultRun(): number {
     );
     return 1;
   }
-  mkdirSync(outDir, { recursive: true });
-  copyFileSync(postPath, join(outDir, "POST.json"));
-  const videoPath = join(here, "video.mp4");
-  const videoCopied = existsSync(videoPath);
-  if (videoCopied) copyFileSync(videoPath, join(outDir, "video.mp4"));
+  let videoCopied = false;
+  try {
+    mkdirSync(outDir, { recursive: true });
+    copyFileSync(postPath, join(outDir, "POST.json"));
+    const videoPath = join(here, "video.mp4");
+    videoCopied = existsSync(videoPath);
+    if (videoCopied) copyFileSync(videoPath, join(outDir, "video.mp4"));
+  } catch (err) {
+    console.error(
+      `main.ts: cannot write output dir ${outDir}: ${(err as Error).message}`,
+    );
+    return 1;
+  }
   console.log(
     `ok: bounty=${BOUNTY} post=${url} video=${videoCopied ? "copied" : "absent"} -> ${outDir}`,
   );
@@ -364,6 +372,11 @@ function writePng(path: string, fb: Frame): void {
 // Scene: the leaderboard clip. Five fictional agents; the last one lands at
 // ~8.5 s and is a video entry. Ranks swap at 4.6 s (slots 1/2) and 7.0 s
 // (slots 0/1); each swap slides over 0.4 s.
+// Scores are attached to RANKS, not to agents: RANK_SCORES is descending, so
+// the displayed order is always PTS-descending at every frame. A swap slides
+// the agents' NAMES between ranks (an agent climbs or falls); the rank's
+// score stays with the rank. This is the invariant QC enforces — never show
+// a lower PTS above a higher one.
 // ---------------------------------------------------------------------------
 
 type Entry = { name: string; score: number; land: number; video: boolean };
@@ -374,6 +387,10 @@ const ENTRIES: Entry[] = [
   { name: "LUMEN", score: 1540, land: 5.0, video: false },
   { name: "GHOST-9", score: 1480, land: 8.5, video: true },
 ];
+// Scores attached to ranks, descending: the score a row shows is the score
+// of its current slot, so rank order always follows PTS descending.
+// (Derived from ENTRIES so the numbers are defined once.)
+const RANK_SCORES: number[] = ENTRIES.map((e) => e.score).sort((a, b) => b - a);
 // Swaps: [time, entry index A, entry index B] — they trade leaderboard slots.
 const SWAPS: Array<[number, number, number]> = [
   [4.6, 1, 2],
@@ -479,8 +496,12 @@ function drawFrame(fb: Frame, t: number): void {
       fb.text("LAST ENTRY", tagX + 11, y + 46, 2, INK);
     }
     // Score ticks up over ~1.2 s after the row lands, then freezes at the lock.
+    // The target is the score of the row's current SLOT (RANK_SCORES), not the
+    // agent's own score — so the board is always sorted by PTS descending,
+    // even while a swap slides the names between ranks.
     const shown = Math.round(
-      e.score * easeOutCubic((Math.min(t, LOCK_T) - e.land) / 1.2),
+      RANK_SCORES[slot] *
+        easeOutCubic((Math.min(t, LOCK_T) - e.land) / 1.2),
     );
     fb.textRight(String(shown), rx + rw - 32, y + 32, 5, WHITE);
     fb.textRight("PTS", rx + rw - 32, y + 84, 2, MUTED);
@@ -551,6 +572,8 @@ function render(): number {
 
   // ffmpeg assembly. Inputs: 0 = frames, 1 = badge (looped still),
   // 2 = referral card (offset to start at 9.5 s), 3 = voiceover.
+  // The voiceover is loudness-normalised to -15 LUFS integrated (true peak
+  // -1.5 dBFS) so the mix lands in the -16..-12.5 LUFS band.
   const codeY = 702; // fontsize 62 centred on the field centre (733)
   const filter =
     "[0:v]split[a][b];" +
@@ -561,7 +584,7 @@ function render(): number {
     "[bg][2:v]overlay=0:0:enable='between(t,9.5,12)'[card];" +
     `[card]drawbox=x=430:y=692:w=9:h=81:color=white:t=fill:enable='between(t,${LOCK_T + REST},12)',` +
     `drawtext=fontfile=${join(here, "assets", "JetBrainsMono-Bold.ttf")}:text='${REFERRAL_CODE}':fontsize=62:fontcolor=#191419:x=432:y=${codeY}:enable='between(t,${LOCK_T + REST},12)'[vout];` +
-    "[3:a]atrim=0:12,asetpts=PTS-STARTPTS[aout]";
+    "[3:a]atrim=0:12,asetpts=PTS-STARTPTS,loudnorm=I=-15:TP=-1.5:LRA=2:linear=true[aout]";
   const args = [
     "-y",
     "-framerate", String(FPS),
